@@ -1,6 +1,17 @@
 -- PostgreSQL with custom time_bucket() function
 -- This mimics TimescaleDB's time_bucket() to maintain API compatibility
 -- Use this with Cloud SQL PostgreSQL for zero code changes!
+--
+-- Schema layout:
+--   internal.production_data_raw  — raw streamed data INCLUDING provenance
+--                                   columns (original_time, scenario_id,
+--                                   is_modified). Only trusted services
+--                                   (streamer, API) may read this.
+--   public.production_data        — sanitized VIEW with operational columns
+--                                   only. This is the ONLY surface exposed to
+--                                   AI-agent consumers (role: flo_agent), so
+--                                   nothing they query reveals the original
+--                                   timeline or synthetic-anomaly labels.
 
 -- ============================================================================
 -- Custom time_bucket() Function (TimescaleDB-compatible)
@@ -41,10 +52,16 @@ COMMENT ON FUNCTION time_bucket(INTERVAL, TIMESTAMPTZ) IS
 'Custom time_bucket function that mimics TimescaleDB behavior. Buckets timestamps into regular intervals.';
 
 -- ============================================================================
--- Production Data Table
+-- Internal schema — raw data with provenance, hidden from agent consumers
 -- ============================================================================
 
-CREATE TABLE IF NOT EXISTS production_data (
+CREATE SCHEMA IF NOT EXISTS internal;
+
+-- ============================================================================
+-- Production Data Table (raw, internal only)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS internal.production_data_raw (
     time TIMESTAMPTZ NOT NULL,
     original_time TIMESTAMPTZ NOT NULL,
     well_name VARCHAR(50) NOT NULL,
@@ -67,6 +84,8 @@ CREATE TABLE IF NOT EXISTS production_data (
     gor DOUBLE PRECISION,
     watercut DOUBLE PRECISION,
     liquid_rate DOUBLE PRECISION,
+    scenario_id VARCHAR(50),
+    is_modified BOOLEAN DEFAULT FALSE,
     PRIMARY KEY (well_name, time)
 );
 
@@ -75,22 +94,56 @@ CREATE TABLE IF NOT EXISTS production_data (
 -- ============================================================================
 
 -- Primary time-based index (most important for time-series queries)
-CREATE INDEX IF NOT EXISTS idx_time ON production_data (time DESC);
+CREATE INDEX IF NOT EXISTS idx_time ON internal.production_data_raw (time DESC);
 
 -- Composite indexes for common query patterns
-CREATE INDEX IF NOT EXISTS idx_well_name_time ON production_data (well_name, time DESC);
-CREATE INDEX IF NOT EXISTS idx_well_type_time ON production_data (well_type, time DESC);
-CREATE INDEX IF NOT EXISTS idx_original_time ON production_data (original_time DESC);
+CREATE INDEX IF NOT EXISTS idx_well_name_time ON internal.production_data_raw (well_name, time DESC);
+CREATE INDEX IF NOT EXISTS idx_well_type_time ON internal.production_data_raw (well_type, time DESC);
+CREATE INDEX IF NOT EXISTS idx_original_time ON internal.production_data_raw (original_time DESC);
 
 -- Covering index for aggregation queries (includes frequently accessed columns)
-CREATE INDEX IF NOT EXISTS idx_time_well_rates ON production_data (time DESC, well_name)
+CREATE INDEX IF NOT EXISTS idx_time_well_rates ON internal.production_data_raw (time DESC, well_name)
     INCLUDE (oil_rate, gas_rate, water_rate, gor, watercut);
+
+-- Indexes for label-based queries (choke passing anomaly detection)
+CREATE INDEX IF NOT EXISTS idx_scenario_id ON internal.production_data_raw (scenario_id) WHERE scenario_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_is_modified_time ON internal.production_data_raw (is_modified, time DESC) WHERE is_modified = true;
+
+-- ============================================================================
+-- Sanitized Agent-Facing View (public schema)
+-- ============================================================================
+-- Operational columns only — no original_time, scenario_id, or is_modified.
+
+CREATE OR REPLACE VIEW public.production_data AS
+SELECT
+    time,
+    well_name,
+    well_type,
+    oil_rate,
+    gas_rate,
+    water_rate,
+    water_inj_rate,
+    liquid_rate,
+    gor,
+    watercut,
+    on_stream_hrs,
+    downhole_pressure,
+    downhole_temperature,
+    dp_tubing,
+    annulus_pressure,
+    choke_size,
+    choke_size_uom,
+    dp_choke_size,
+    thp,
+    wht,
+    flow_kind
+FROM internal.production_data_raw;
 
 -- ============================================================================
 -- Materialized View: Latest Production (for dashboards)
 -- ============================================================================
 
-CREATE MATERIALIZED VIEW IF NOT EXISTS latest_production AS
+CREATE MATERIALIZED VIEW IF NOT EXISTS internal.latest_production AS
 SELECT DISTINCT ON (well_name)
     well_name,
     time,
@@ -110,19 +163,21 @@ SELECT DISTINCT ON (well_name)
     wht,
     gor,
     watercut,
-    liquid_rate
-FROM production_data
+    liquid_rate,
+    scenario_id,
+    is_modified
+FROM internal.production_data_raw
 ORDER BY well_name, time DESC;
 
 -- Index on materialized view for fast lookups
-CREATE UNIQUE INDEX IF NOT EXISTS idx_latest_well ON latest_production (well_name);
-CREATE INDEX IF NOT EXISTS idx_latest_well_type ON latest_production (well_type);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_latest_well ON internal.latest_production (well_name);
+CREATE INDEX IF NOT EXISTS idx_latest_well_type ON internal.latest_production (well_type);
 
 -- ============================================================================
 -- Materialized View: Hourly Production Statistics
 -- ============================================================================
 
-CREATE MATERIALIZED VIEW IF NOT EXISTS hourly_production_stats AS
+CREATE MATERIALIZED VIEW IF NOT EXISTS internal.hourly_production_stats AS
 SELECT
     time_bucket('1 hour'::INTERVAL, time) AS hour,
     well_name,
@@ -137,13 +192,13 @@ SELECT
     AVG(gor) as avg_gor,
     AVG(watercut) as avg_watercut,
     COUNT(*) as data_points
-FROM production_data
+FROM internal.production_data_raw
 GROUP BY time_bucket('1 hour'::INTERVAL, time), well_name, well_type;
 
 -- Indexes on hourly stats for fast queries
-CREATE INDEX IF NOT EXISTS idx_hourly_stats_hour ON hourly_production_stats (hour DESC);
-CREATE INDEX IF NOT EXISTS idx_hourly_stats_well ON hourly_production_stats (well_name, hour DESC);
-CREATE INDEX IF NOT EXISTS idx_hourly_stats_type ON hourly_production_stats (well_type, hour DESC);
+CREATE INDEX IF NOT EXISTS idx_hourly_stats_hour ON internal.hourly_production_stats (hour DESC);
+CREATE INDEX IF NOT EXISTS idx_hourly_stats_well ON internal.hourly_production_stats (well_name, hour DESC);
+CREATE INDEX IF NOT EXISTS idx_hourly_stats_type ON internal.hourly_production_stats (well_type, hour DESC);
 
 -- ============================================================================
 -- Helper Functions
@@ -154,10 +209,10 @@ CREATE OR REPLACE FUNCTION refresh_materialized_views()
 RETURNS void AS $$
 BEGIN
     -- Refresh latest production view (used by dashboards)
-    REFRESH MATERIALIZED VIEW CONCURRENTLY latest_production;
+    REFRESH MATERIALIZED VIEW CONCURRENTLY internal.latest_production;
 
     -- Refresh hourly stats view (used by time-series queries)
-    REFRESH MATERIALIZED VIEW CONCURRENTLY hourly_production_stats;
+    REFRESH MATERIALIZED VIEW CONCURRENTLY internal.hourly_production_stats;
 
     RAISE NOTICE 'Materialized views refreshed successfully';
 END;
@@ -174,13 +229,13 @@ RETURNS TABLE (
 ) AS $$
 BEGIN
     RETURN QUERY
-    SELECT 'total_records'::VARCHAR, COUNT(*)::BIGINT FROM production_data
+    SELECT 'total_records'::VARCHAR, COUNT(*)::BIGINT FROM internal.production_data_raw
     UNION ALL
-    SELECT 'total_wells'::VARCHAR, COUNT(DISTINCT well_name)::BIGINT FROM production_data
+    SELECT 'total_wells'::VARCHAR, COUNT(DISTINCT well_name)::BIGINT FROM internal.production_data_raw
     UNION ALL
-    SELECT 'producer_wells'::VARCHAR, COUNT(DISTINCT well_name)::BIGINT FROM production_data WHERE well_type = 'OP'
+    SELECT 'producer_wells'::VARCHAR, COUNT(DISTINCT well_name)::BIGINT FROM internal.production_data_raw WHERE well_type = 'OP'
     UNION ALL
-    SELECT 'injector_wells'::VARCHAR, COUNT(DISTINCT well_name)::BIGINT FROM production_data WHERE well_type = 'WI';
+    SELECT 'injector_wells'::VARCHAR, COUNT(DISTINCT well_name)::BIGINT FROM internal.production_data_raw WHERE well_type = 'WI';
 END;
 $$ LANGUAGE plpgsql;
 
@@ -188,19 +243,46 @@ $$ LANGUAGE plpgsql;
 -- Permissions
 -- ============================================================================
 
--- Grant privileges on tables
+-- Grant privileges on tables (trusted services connect as flodata)
 GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO flodata;
 GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO flodata;
+GRANT ALL PRIVILEGES ON SCHEMA internal TO flodata;
+GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA internal TO flodata;
 
 -- Grant privileges on materialized views (required for REFRESH)
-ALTER MATERIALIZED VIEW latest_production OWNER TO flodata;
-ALTER MATERIALIZED VIEW hourly_production_stats OWNER TO flodata;
+ALTER MATERIALIZED VIEW internal.latest_production OWNER TO flodata;
+ALTER MATERIALIZED VIEW internal.hourly_production_stats OWNER TO flodata;
 
 -- Grant execute on functions
 GRANT EXECUTE ON FUNCTION time_bucket(INTERVAL, TIMESTAMPTZ) TO flodata;
 GRANT EXECUTE ON FUNCTION time_bucket(TEXT, TIMESTAMPTZ) TO flodata;
 GRANT EXECUTE ON FUNCTION refresh_materialized_views() TO flodata;
 GRANT EXECUTE ON FUNCTION get_database_stats() TO flodata;
+
+-- ----------------------------------------------------------------------------
+-- Restricted role for AI-agent consumers (e.g. the Flo agent)
+-- ----------------------------------------------------------------------------
+-- flo_agent sees ONLY the sanitized public.production_data view. It has no
+-- access to the internal schema, so the original timeline and anomaly labels
+-- are invisible to it.
+
+DO $$
+BEGIN
+    CREATE ROLE flo_agent LOGIN PASSWORD 'flo_agent_secret';
+EXCEPTION WHEN duplicate_object THEN
+    RAISE NOTICE 'Role flo_agent already exists, skipping';
+END $$;
+
+DO $$
+BEGIN
+    EXECUTE format('GRANT CONNECT ON DATABASE %I TO flo_agent', current_database());
+END $$;
+
+GRANT USAGE ON SCHEMA public TO flo_agent;
+GRANT SELECT ON public.production_data TO flo_agent;
+
+REVOKE ALL ON SCHEMA internal FROM flo_agent;
+REVOKE ALL ON ALL TABLES IN SCHEMA internal FROM flo_agent;
 
 -- ============================================================================
 -- Helpful Notes
@@ -217,27 +299,18 @@ USAGE NOTES:
    - Option B: Call from your application after data inserts
    - Recommendation: Refresh every 5-15 minutes for real-time dashboards
 
-3. Performance considerations:
+3. Provenance isolation:
+   - Raw data (with original_time, scenario_id, is_modified) lives in
+     internal.production_data_raw — readable only by trusted service roles.
+   - Agent consumers connect as flo_agent and can only read the sanitized
+     public.production_data view, so the data appears to be a live feed.
+
+4. Performance considerations:
    - Good for datasets up to 10-50 GB
    - Time-based queries are fast thanks to indexes
    - Consider partitioning if data grows beyond 50 GB
 
-4. What you're missing compared to TimescaleDB:
-   - Automatic compression (manual workaround: partition and compress old data)
-   - Continuous aggregates (we use materialized views instead)
-   - Automatic retention policies (manual: DROP old partitions)
-   - Some advanced time-series functions
-
-5. To schedule materialized view refresh with Cloud Scheduler:
-   ```bash
-   # Create Cloud Scheduler job to refresh views every 5 minutes
-   gcloud scheduler jobs create http refresh-views \
-     --schedule="*/5 * * * *" \
-     --uri="https://your-api-url.run.app/admin/refresh-views" \
-     --http-method=POST
-   ```
-
-6. Query examples that work with time_bucket():
+5. Query examples that work with time_bucket():
    ```sql
    -- Hourly averages
    SELECT time_bucket('1 hour', time) as hour, AVG(oil_rate)
@@ -252,7 +325,7 @@ USAGE NOTES:
    GROUP BY day;
    ```
 
-7. Upgrading to TimescaleDB later:
+6. Upgrading to TimescaleDB later:
    If you outgrow PostgreSQL, you can migrate to Timescale Cloud:
    - Dump your data: pg_dump
    - Create TimescaleDB hypertable

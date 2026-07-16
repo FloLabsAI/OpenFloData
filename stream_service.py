@@ -64,6 +64,15 @@ class ProductionStreamer:
         self.streaming_mode = False  # False = batch mode, True = real-time mode
         self.pg_conn = None
         self.duck_conn = None
+        self.has_label_columns = False  # Whether DuckDB source has scenario_id/is_modified
+
+        # Persistent time anchor: pins ONE original timestamp to ONE real-world
+        # timestamp so the original→real mapping is constant across days and
+        # restarts. (A shift recomputed against a moving "today" advances mapped
+        # timestamps 2 hours per real hour and drifts into the future.)
+        self.real_anchor: pd.Timestamp | None = None
+        self.original_anchor: pd.Timestamp | None = None
+        self.time_shift: timedelta | None = None
 
         # Setup signal handlers
         signal.signal(signal.SIGINT, self.signal_handler)
@@ -82,6 +91,12 @@ class ProductionStreamer:
         try:
             self.duck_conn = duckdb.connect(self.duckdb_path, read_only=True)
             logger.success(f"Connected to DuckDB: {self.duckdb_path}")
+
+            # Detect label columns for choke passing anomaly data
+            cols = self.duck_conn.execute("DESCRIBE prod_hourly_data").fetchdf()["column_name"].tolist()
+            self.has_label_columns = "scenario_id" in cols
+            if self.has_label_columns:
+                logger.info("Detected label columns (scenario_id, is_modified) in source data")
         except Exception as e:
             logger.error(f"Failed to connect to DuckDB: {e}")
             raise
@@ -131,6 +146,66 @@ class ProductionStreamer:
         self.max_date = pd.Timestamp(result["max_date"].iloc[0])
         return self.min_date, self.max_date
 
+    def _load_or_create_anchor(self):
+        """Load the persistent time anchor, creating it on first run.
+
+        The anchor maps `original_anchor` (midnight of the source day selected
+        by START_OFFSET_DAYS) to `real_anchor` (local midnight of the day the
+        stream was first initialised). The resulting `time_shift` is constant
+        for the lifetime of the database, so streamed timestamps always land
+        exactly at "now" — across midnights, restarts, and catch-ups.
+        """
+        cursor = self.pg_conn.cursor()
+        cursor.execute(
+            """
+            CREATE TABLE IF NOT EXISTS internal.stream_anchor (
+                id INTEGER PRIMARY KEY DEFAULT 1,
+                real_anchor TIMESTAMPTZ NOT NULL,
+                original_anchor TIMESTAMPTZ NOT NULL
+            )
+            """
+        )
+        self.pg_conn.commit()
+
+        cursor.execute("SELECT real_anchor, original_anchor FROM internal.stream_anchor WHERE id = 1")
+        row = cursor.fetchone()
+
+        if row:
+            self.real_anchor = pd.Timestamp(row[0]).tz_convert("UTC")
+            self.original_anchor = pd.Timestamp(row[1]).tz_convert("UTC")
+            logger.info(
+                f"Loaded time anchor: original {self.original_anchor} → real {self.real_anchor}"
+            )
+        else:
+            today_local = datetime.now(self.local_tz).replace(hour=0, minute=0, second=0, microsecond=0)
+            self.real_anchor = pd.Timestamp(today_local.astimezone(UTC))
+
+            original_midnight = (self.min_date + timedelta(days=self.start_offset_days)).replace(
+                hour=0, minute=0, second=0, microsecond=0
+            )
+            self.original_anchor = (
+                pd.Timestamp(original_midnight, tz="UTC")
+                if original_midnight.tzinfo is None
+                else pd.Timestamp(original_midnight).tz_convert("UTC")
+            )
+
+            cursor.execute(
+                "INSERT INTO internal.stream_anchor (id, real_anchor, original_anchor) VALUES (1, %s, %s)",
+                (self.real_anchor.to_pydatetime(), self.original_anchor.to_pydatetime()),
+            )
+            self.pg_conn.commit()
+            logger.info(
+                f"Created time anchor: original {self.original_anchor} → real {self.real_anchor}"
+            )
+
+        cursor.close()
+        self.time_shift = self.real_anchor - self.original_anchor
+
+    def expected_original_now(self) -> pd.Timestamp:
+        """Original-timeline timestamp corresponding to the current wall clock."""
+        now_utc = pd.Timestamp(datetime.now(UTC))
+        return self.original_anchor + (now_utc - self.real_anchor)
+
     def initialize_stream_position(self):
         """Determine where to start streaming from and what mode to use."""
         min_date, max_date = self.get_data_range()
@@ -141,15 +216,18 @@ class ProductionStreamer:
         logger.info(f"│ Total: {total_days} days of production data                         │")
         logger.info("└─────────────────────────────────────────────────────────────┘")
 
-        # Set reference date (the date in source data that maps to "today 00:00")
-        self.reference_date = min_date + timedelta(days=self.start_offset_days)
-        if self.reference_date > max_date:
-            logger.warning(f"START_OFFSET_DAYS ({self.start_offset_days}) exceeds data range. Using end date.")
-            self.reference_date = max_date
+        self._load_or_create_anchor()
+
+        # Where the source timeline "should" be right now (floored to the hour)
+        expected_now = self.expected_original_now().tz_localize(None).floor("h")
+        if expected_now > max_date:
+            logger.warning("Stream position exceeds data range. Clamping to end date.")
+            expected_now = pd.Timestamp(max_date)
+        self.reference_date = expected_now
 
         # Check if there's already data in TimescaleDB
         cursor = self.pg_conn.cursor()
-        cursor.execute("SELECT MAX(time), MAX(original_time) FROM production_data")
+        cursor.execute("SELECT MAX(time), MAX(original_time) FROM internal.production_data_raw")
         result = cursor.fetchone()
         last_timestamp = result[0]
         last_original_time = result[1]
@@ -159,33 +237,24 @@ class ProductionStreamer:
             logger.info(f"Found existing data in TimescaleDB (last timestamp: {last_timestamp})")
             logger.info("Resuming streaming from where we left off...")
             # Use the stored original_time instead of calculating it backwards
-            self.current_timestamp = pd.Timestamp(last_original_time)
+            self.current_timestamp = pd.Timestamp(last_original_time).tz_convert("UTC").tz_localize(None)
             self.streaming_mode = True  # Already have historical data, go straight to streaming
             logger.info(f"Resuming from original timestamp: {self.current_timestamp.date()}")
         else:
-            # Starting fresh - need to determine if we should batch load or stream
+            # Starting fresh — batch load history up to the current hour, then stream
             self.current_timestamp = min_date
 
-            if self.start_offset_days > 0:
-                # Batch mode: load historical data quickly up to current hour
+            if expected_now > min_date:
                 self.streaming_mode = False
-
-                # Calculate how many hours into "today" we are
                 now_local = datetime.now(self.local_tz)
-                hours_elapsed_today = now_local.hour
-
-                # Batch load endpoint: reference_date + hours elapsed today
-                batch_end_time = self.reference_date + timedelta(hours=hours_elapsed_today)
-                self.reference_date = batch_end_time  # Update reference to current hour
 
                 logger.info("")
                 logger.info("┌─ Batch Loading Mode ────────────────────────────────────────")
                 logger.info(f"│ START_OFFSET_DAYS set to {self.start_offset_days} days")
                 logger.info(f"│ Current time: {now_local.strftime('%Y-%m-%d %H:%M %Z')}")
-                logger.info(f"│ Hours elapsed today: {hours_elapsed_today}")
                 logger.info("│ ")
                 logger.info("│ Strategy:")
-                logger.info(f"│   1. BATCH LOAD: {min_date.date()} → {batch_end_time}")
+                logger.info(f"│   1. BATCH LOAD: {min_date.date()} → {expected_now}")
                 logger.info("│      (Fast-load historical data up to current hour)")
                 logger.info("│   2. REAL-TIME:  Stream 1 hour at each hour boundary")
                 logger.info("│      (Synchronized to real-world clock)")
@@ -224,20 +293,9 @@ class ProductionStreamer:
                 self.current_timestamp = next_timestamp
                 continue
 
-            # Time-shift to map source data to real-world clock
-            # Formula: offset_time = today_00:00 + (original_time - reference_date_base)
-            today_local = datetime.now(self.local_tz).replace(hour=0, minute=0, second=0, microsecond=0)
-            today_utc = today_local.astimezone(UTC)
-            reference_date_base = (self.min_date + timedelta(days=self.start_offset_days)).replace(
-                hour=0, minute=0, second=0, microsecond=0
-            )
-            reference_date_base_tz = (
-                reference_date_base if reference_date_base.tzinfo else pd.Timestamp(reference_date_base, tz="UTC")
-            )
-
-            # Calculate offset: each hour in source after reference maps to same hour today
-            time_shift = today_utc - reference_date_base_tz
-            df["time"] = pd.to_datetime(df["original_time"], utc=True) + time_shift
+            # Time-shift with the constant persisted anchor:
+            # real_time = original_time + (real_anchor - original_anchor)
+            df["time"] = pd.to_datetime(df["original_time"], utc=True) + self.time_shift
 
             # Insert batch
             self._insert_batch_silent(df)
@@ -290,7 +348,9 @@ class ProductionStreamer:
                 DP_CHOKE_SIZE as dp_choke_size,
                 AVG_WHP_P as thp,
                 AVG_WHT_P as wht,
-                FLOW_KIND as flow_kind
+                FLOW_KIND as flow_kind,
+                {("scenario_id," if self.has_label_columns else "NULL as scenario_id,")}
+                {"is_modified" if self.has_label_columns else "FALSE as is_modified"}
             FROM prod_hourly_data
             WHERE DATEPRD > '{start_ts}'
               AND DATEPRD <= '{end_ts}'
@@ -338,19 +398,9 @@ class ProductionStreamer:
             logger.warning("No more data to stream. Reached end of dataset.")
             return None
 
-        # Time-shift to map source data to real-world clock (same as batch load)
-        # Formula: offset_time = today_00:00 + (original_time - reference_date_base)
-        today_local = datetime.now(self.local_tz).replace(hour=0, minute=0, second=0, microsecond=0)
-        today_utc = today_local.astimezone(UTC)
-        reference_date_base = (self.min_date + timedelta(days=self.start_offset_days)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        reference_date_base_tz = (
-            reference_date_base if reference_date_base.tzinfo else pd.Timestamp(reference_date_base, tz="UTC")
-        )
-
-        time_shift = today_utc - reference_date_base_tz
-        df["time"] = pd.to_datetime(df["original_time"], utc=True) + time_shift
+        # Time-shift with the constant persisted anchor (same as batch load):
+        # real_time = original_time + (real_anchor - original_anchor)
+        df["time"] = pd.to_datetime(df["original_time"], utc=True) + self.time_shift
 
         # Update position
         self.current_timestamp = next_timestamp
@@ -365,24 +415,13 @@ class ProductionStreamer:
         if self.current_timestamp is None:
             return 0.0
 
-        # Calculate what "now" should be in source data timeline
-        # Formula: reference_date_base + (now - today_00:00)
-        today_local = datetime.now(self.local_tz).replace(hour=0, minute=0, second=0, microsecond=0)
-        now_local = datetime.now(self.local_tz)
-        hours_elapsed_today = (now_local - today_local).total_seconds() / 3600
+        # What "now" corresponds to in the source-data timeline, via the anchor
+        expected_timestamp = self.expected_original_now()
 
-        reference_date_base = (self.min_date + timedelta(days=self.start_offset_days)).replace(
-            hour=0, minute=0, second=0, microsecond=0
-        )
-        expected_timestamp = reference_date_base + timedelta(hours=hours_elapsed_today)
-
-        # Convert to timezone-aware for comparison
-        if expected_timestamp.tzinfo is None:
-            expected_timestamp = pd.Timestamp(expected_timestamp, tz="UTC")
         if self.current_timestamp.tzinfo is None:
             current_ts = pd.Timestamp(self.current_timestamp, tz="UTC")
         else:
-            current_ts = self.current_timestamp
+            current_ts = pd.Timestamp(self.current_timestamp).tz_convert("UTC")
 
         # Calculate gap in hours
         gap_hours = (expected_timestamp - current_ts).total_seconds() / 3600
@@ -417,6 +456,8 @@ class ProductionStreamer:
             "gor",
             "watercut",
             "liquid_rate",
+            "scenario_id",
+            "is_modified",
         ]
 
         # Convert DataFrame to list of tuples
@@ -428,7 +469,7 @@ class ProductionStreamer:
             execute_values(
                 cursor,
                 f"""
-                INSERT INTO production_data ({", ".join(columns)})
+                INSERT INTO internal.production_data_raw ({", ".join(columns)})
                 VALUES %s
                 ON CONFLICT DO NOTHING
                 """,
@@ -439,7 +480,7 @@ class ProductionStreamer:
 
             # Refresh materialized view
             try:
-                cursor.execute("REFRESH MATERIALIZED VIEW latest_production")
+                cursor.execute("REFRESH MATERIALIZED VIEW internal.latest_production")
                 self.pg_conn.commit()
             except psycopg2.errors.InsufficientPrivilege:
                 # Silently skip if no permissions - batch loading should continue
@@ -483,6 +524,8 @@ class ProductionStreamer:
             "gor",
             "watercut",
             "liquid_rate",
+            "scenario_id",
+            "is_modified",
         ]
 
         # Convert DataFrame to list of tuples
@@ -494,7 +537,7 @@ class ProductionStreamer:
             execute_values(
                 cursor,
                 f"""
-                INSERT INTO production_data ({", ".join(columns)})
+                INSERT INTO internal.production_data_raw ({", ".join(columns)})
                 VALUES %s
                 ON CONFLICT DO NOTHING
                 """,
@@ -505,7 +548,7 @@ class ProductionStreamer:
 
             # Refresh materialized view periodically
             try:
-                cursor.execute("REFRESH MATERIALIZED VIEW latest_production")
+                cursor.execute("REFRESH MATERIALIZED VIEW internal.latest_production")
                 self.pg_conn.commit()
             except psycopg2.errors.InsufficientPrivilege as e:
                 logger.warning(f"Cannot refresh materialized view (insufficient privileges): {e}")
@@ -567,7 +610,7 @@ class ProductionStreamer:
             self.initialize_stream_position()
 
             # Phase 1: Batch load historical data (if needed)
-            if not self.streaming_mode and self.start_offset_days > 0:
+            if not self.streaming_mode:
                 completed = self.batch_load_historical_data()
                 if not completed:
                     logger.warning("Batch load was interrupted")

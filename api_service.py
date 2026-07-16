@@ -318,13 +318,13 @@ async def get_current_production(well_type: WellType = Query(WellType.PRODUCER, 
     try:
         if well_type == WellType.ALL:
             query = """
-                SELECT * FROM latest_production
+                SELECT * FROM internal.latest_production
                 ORDER BY well_name
             """
             cursor.execute(query)
         else:
             query = """
-                SELECT * FROM latest_production
+                SELECT * FROM internal.latest_production
                 WHERE well_type = %s
                 ORDER BY well_name
             """

@@ -181,9 +181,13 @@ class TestTimeBehindCalculation:
         streamer.start_offset_days = 365
         streamer.local_tz = ZoneInfo("UTC")
 
+        # Anchor: source day 365 midnight ↔ real 2024-01-15 midnight
+        streamer.original_anchor = streamer.min_date + timedelta(days=365)
+        streamer.real_anchor = pd.Timestamp("2024-01-15 00:00:00", tz="UTC")
+        streamer.time_shift = streamer.real_anchor - streamer.original_anchor
+
         # Set position to exactly where it should be
-        reference_base = streamer.min_date + timedelta(days=365)
-        expected_position = reference_base + timedelta(hours=14.5)
+        expected_position = streamer.original_anchor + timedelta(hours=14.5)
         streamer.current_timestamp = expected_position
 
         hours_behind = streamer.calculate_time_behind()
@@ -201,9 +205,13 @@ class TestTimeBehindCalculation:
         streamer.start_offset_days = 365
         streamer.local_tz = ZoneInfo("UTC")
 
+        # Anchor: source day 365 midnight ↔ real 2024-01-15 midnight
+        streamer.original_anchor = streamer.min_date + timedelta(days=365)
+        streamer.real_anchor = pd.Timestamp("2024-01-15 00:00:00", tz="UTC")
+        streamer.time_shift = streamer.real_anchor - streamer.original_anchor
+
         # Set position 5 hours behind
-        reference_base = streamer.min_date + timedelta(days=365)
-        expected_position = reference_base + timedelta(hours=14.5)
+        expected_position = streamer.original_anchor + timedelta(hours=14.5)
         streamer.current_timestamp = expected_position - timedelta(hours=5)
 
         hours_behind = streamer.calculate_time_behind()
